@@ -1,0 +1,15 @@
+name: Enderchest
+version: 1.0.0
+author: Coryson
+description: A plugin for custom enderchest management
+main: de.coryson.enderchest.EnderchestMain
+api-version: 1.21
+commands:
+  enderchest:
+    description: Zeigt die Endertruhe eines Spielers an
+    usage: /enderchest [Spielername]
+    aliases: [ec]
+permissions:
+  enderchest.admin:
+    description: Erlaubt es, die Endertruhe eines Spielers anzuzeigen
+    default: op
