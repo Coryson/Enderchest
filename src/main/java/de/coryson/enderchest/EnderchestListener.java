@@ -1,6 +1,5 @@
 package de.coryson.enderchest;
 
-import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
@@ -22,8 +21,8 @@ import org.bukkit.inventory.Inventory;
 import org.jetbrains.annotations.NotNull;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.*;
+import java.util.logging.Level;
 
 public class EnderchestListener implements Listener {
 
@@ -172,7 +171,7 @@ public class EnderchestListener implements Listener {
                 }
             }
         } catch (Exception ex) {
-            ex.printStackTrace();
+            plugin.getLogger().log(Level.SEVERE, "Fehler beim senden der Animation:", ex);
         }
     }
 }

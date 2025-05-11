@@ -1,5 +1,5 @@
 name: Enderchest
-version: 1.0.0
+version: 1.0.2
 author: Coryson
 description: A plugin for custom enderchest management
 main: de.coryson.enderchest.EnderchestMain

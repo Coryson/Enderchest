@@ -1,0 +1,8 @@
+database:
+  name:
+  username:
+  password:
+  use-socket: true # default: true
+  socket: /var/run/mysqld/mysqld.sock
+  host: localhost
+  port: 3306

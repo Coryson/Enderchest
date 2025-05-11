@@ -1,62 +1,50 @@
 package de.coryson.enderchest;
 
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
-import org.bukkit.Bukkit;
-import org.bukkit.OfflinePlayer;
-import org.bukkit.command.Command;
-import org.bukkit.command.CommandSender;
-import org.bukkit.command.TabExecutor;
+import net.kyori.adventure.text.format.TextDecoration;
+import org.bukkit.*;
+import org.bukkit.command.*;
+import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Listener;
-import org.bukkit.inventory.Inventory;
-import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.*;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
-import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.*;
 
-import java.io.File;
 import java.sql.*;
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.Base64;
+import java.util.concurrent.*;
+import java.util.logging.Level;
 import java.util.stream.Collectors;
+
+import static de.coryson.enderchest.CommandErrorHelper.sendCommandError;
 
 public class EnderchestMain extends JavaPlugin implements Listener, TabExecutor {
 
-    private Connection connection;
+    private HikariDataSource dataSource;
     private final Map<UUID, Inventory> enderchestCache = new ConcurrentHashMap<>();
-    private EnderchestBackup backupManager;
-    private BukkitTask backupTask;
     private BukkitTask adminViewSyncTask;
 
     @Override
     public void onEnable() {
+        saveDefaultConfig();
         enderchestCache.clear();
 
-        if (!createDatabase()) {
-            getLogger().warning("[Enderchest] Database corrupted! Attempting to restore last backup...");
-            if (EnderchestBackup.restoreLatestBackup(new File(getDataFolder(), "enderchests.db"), getDataFolder())) {
-                getLogger().info("[Enderchest] Backup successfully restored.");
-                createDatabase();
-            } else {
-                getLogger().severe("[Enderchest] Failed to restore backup!");
-                getServer().getPluginManager().disablePlugin(this);
-                return;
-            }
+        if (!connectDatabase()) {
+            getLogger().severe("Es konnte keine Verbindung zur Datenbank hergestellt werden. Bitte überprüfen Sie die Konfiguration.");
+            getServer().getPluginManager().disablePlugin(this);
+            return;
         }
+        createTable();
 
-        backupManager = new EnderchestBackup(this, new File(getDataFolder(), "enderchests.db"));
         Bukkit.getPluginManager().registerEvents(new EnderchestListener(this), this);
         Objects.requireNonNull(this.getCommand("enderchest")).setExecutor(this);
         Objects.requireNonNull(this.getCommand("enderchest")).setTabCompleter(this);
-
-        backupTask = Bukkit.getScheduler().runTaskTimerAsynchronously(this, () -> {
-            backupManager.createBackup();
-            backupManager.cleanOldBackups(7);
-        }, 20L, 20L * 60L * 60L * 6L);
 
         adminViewSyncTask = Bukkit.getScheduler().runTaskTimer(this, () -> {
             for (UUID adminUUID : EnderchestListener.activeAdminViews.keySet()) {
@@ -74,61 +62,78 @@ public class EnderchestMain extends JavaPlugin implements Listener, TabExecutor 
 
     @Override
     public void onDisable() {
-        if (backupTask != null) backupTask.cancel();
         if (adminViewSyncTask != null) adminViewSyncTask.cancel();
-        if (connection != null) {
-            try {
-                connection.close();
-            } catch (SQLException e) {
-                e.printStackTrace();
-            }
-        }
+        if (dataSource != null && !dataSource.isClosed()) dataSource.close();
         enderchestCache.clear();
     }
 
-    private boolean createDatabase() {
+    private boolean connectDatabase() {
         try {
-            File dbFile = new File(getDataFolder(), "enderchests.db");
-            if (!dbFile.getParentFile().exists()) dbFile.getParentFile().mkdirs();
+            FileConfiguration config = getConfig();
+            String database = config.getString("database.name", "");
+            String username = config.getString("database.username", "");
+            String password = config.getString("database.password", "");
+            boolean useSocket = config.getBoolean("database.use-socket", true);
+            String socketPath = config.getString("database.socket", "/var/run/mysqld/mysqld.sock");
+            String host = config.getString("database.host", "localhost");
+            int port = config.getInt("database.port", 3306);
 
-            connection = DriverManager.getConnection("jdbc:sqlite:" + dbFile.getPath());
-            try (Statement stmt = connection.createStatement()) {
-                stmt.executeUpdate("CREATE TABLE IF NOT EXISTS enderchests (uuid TEXT PRIMARY KEY, items TEXT)");
+            HikariConfig hikariConfig = new HikariConfig();
+            if (useSocket) {
+                hikariConfig.setJdbcUrl("jdbc:mysql://localhost:3306/" + database + "?useUnixSocket=true&unixSocketPath=" + socketPath);
+            } else {
+                hikariConfig.setJdbcUrl("jdbc:mysql://" + host + ":" + port + "/" + database);
             }
+            hikariConfig.setUsername(username);
+            hikariConfig.setPassword(password);
+            hikariConfig.setMaximumPoolSize(10);
+            hikariConfig.setConnectionTimeout(30000);
+            hikariConfig.setIdleTimeout(600000);
+            hikariConfig.setMaxLifetime(1800000);
+            hikariConfig.setKeepaliveTime(300000);
+            hikariConfig.setValidationTimeout(5000);
+            hikariConfig.setConnectionTestQuery("SELECT 1");
+            hikariConfig.setInitializationFailTimeout(-1);
+
+            dataSource = new HikariDataSource(hikariConfig);
             return true;
-        } catch (SQLException e) {
-            e.printStackTrace();
+        } catch (Exception e) {
+            getLogger().log(Level.SEVERE, "Fehler beim aufbauen der Datenbankverbindung:", e);
             return false;
+        }
+    }
+
+    private void createTable() {
+        try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.executeUpdate("CREATE TABLE IF NOT EXISTS enderchests (uuid VARCHAR(36) PRIMARY KEY, items LONGTEXT)");
+        } catch (SQLException e) {
+            getLogger().log(Level.SEVERE, "Fehler beim Erstellen der Tabelle:", e);
         }
     }
 
     public void saveEnderchest(UUID uuid, Inventory inv) {
         CompletableFuture.runAsync(() -> {
-            try (PreparedStatement stmt = connection.prepareStatement("REPLACE INTO enderchests (uuid, items) VALUES (?, ?)")) {
+            try (Connection conn = dataSource.getConnection(); PreparedStatement stmt = conn.prepareStatement("REPLACE INTO enderchests (uuid, items) VALUES (?, ?)")) {
                 stmt.setString(1, uuid.toString());
                 stmt.setString(2, encodeInventory(inv));
                 stmt.executeUpdate();
             } catch (SQLException e) {
-                e.printStackTrace();
+                getLogger().log(Level.SEVERE, "Fehler beim speichern:", e);
             }
         });
     }
 
     public void loadEnderchest(UUID uuid, boolean adminView, EnderchestCallback<Inventory> callback) {
         CompletableFuture.runAsync(() -> {
-            try (PreparedStatement stmt = connection.prepareStatement("SELECT items FROM enderchests WHERE uuid = ?")) {
+            try (Connection conn = dataSource.getConnection(); PreparedStatement stmt = conn.prepareStatement("SELECT items FROM enderchests WHERE uuid = ?")) {
                 stmt.setString(1, uuid.toString());
                 ResultSet rs = stmt.executeQuery();
 
                 Inventory inv = enderchestCache.computeIfAbsent(uuid, id -> Bukkit.createInventory(null, 54, Component.text("Endertruhe").color(NamedTextColor.DARK_PURPLE)));
-
-                if (rs.next()) {
-                    decodeInventory(rs.getString("items"), inv);
-                }
-
+                if (rs.next()) decodeInventory(rs.getString("items"), inv);
                 callback.call(inv);
             } catch (SQLException e) {
-                e.printStackTrace();
+                getLogger().log(Level.SEVERE, "Fehler beim laden:", e);
             }
         });
     }
@@ -136,11 +141,8 @@ public class EnderchestMain extends JavaPlugin implements Listener, TabExecutor 
     private String encodeInventory(Inventory inv) {
         List<String> items = new ArrayList<>();
         for (ItemStack item : inv.getContents()) {
-            if (item != null) {
-                items.add(Base64.getEncoder().encodeToString(item.serializeAsBytes()));
-            } else {
-                items.add("");
-            }
+            if (item != null) items.add(Base64.getEncoder().encodeToString(item.serializeAsBytes()));
+            else items.add("");
         }
         return String.join(";", items);
     }
@@ -169,7 +171,7 @@ public class EnderchestMain extends JavaPlugin implements Listener, TabExecutor 
             }
 
             if (args.length != 1) {
-                player.sendMessage(Component.text("Benutzung: /enderchest <Spieler>", NamedTextColor.RED));
+                sendCommandError(player, "/enderchest");
                 return true;
             }
 
@@ -179,7 +181,9 @@ public class EnderchestMain extends JavaPlugin implements Listener, TabExecutor 
             if (target.hasPlayedBefore() || target.isOnline()) {
                 OfflinePlayer finalTarget = target;
                 loadEnderchest(finalTarget.getUniqueId(), true, realInv -> Bukkit.getScheduler().runTask(this, () -> {
-                    Inventory adminView = Bukkit.createInventory(null, realInv.getSize(), Component.text("Endertruhe von " + finalTarget.getName()).color(NamedTextColor.DARK_PURPLE));
+                    Inventory adminView = Bukkit.createInventory(null, realInv.getSize(),
+                            Component.text("Endertruhe von ", NamedTextColor.DARK_PURPLE)
+                                    .append(Component.text(Objects.requireNonNull(finalTarget.getName()), NamedTextColor.DARK_PURPLE).decorate(TextDecoration.BOLD)));
                     adminView.setContents(realInv.getContents());
 
                     player.openInventory(adminView);
@@ -188,20 +192,18 @@ public class EnderchestMain extends JavaPlugin implements Listener, TabExecutor 
                     EnderchestListener.activeAdminViews.put(player.getUniqueId(), new EnderchestListener.AdminView(finalTarget.getUniqueId(), adminView));
                 }));
             } else {
-                player.sendMessage(Component.text("Spieler nicht gefunden!", NamedTextColor.RED));
+                player.sendMessage(Component.text("Spieler nicht gefunden", NamedTextColor.RED));
             }
             return true;
         }
-
         return false;
     }
 
     @Override
     public @Nullable List<String> onTabComplete(@NotNull CommandSender sender, @NotNull Command command, @NotNull String alias, @NotNull String @NotNull [] args) {
-        if (command.getName().equalsIgnoreCase("enderchest") && args.length == 1) {
-            return Arrays.stream(Bukkit.getOfflinePlayers())
-                    .map(OfflinePlayer::getName)
-                    .filter(Objects::nonNull)
+        if (command.getName().equalsIgnoreCase("enderchest") && sender instanceof Player player && player.hasPermission("enderchest.admin") && args.length == 1) {
+            return Bukkit.getOnlinePlayers().stream()
+                    .map(Player::getName)
                     .filter(name -> name.toLowerCase().startsWith(args[0].toLowerCase()))
                     .collect(Collectors.toList());
         }
